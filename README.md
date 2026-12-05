@@ -51,7 +51,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test.ps1
 
 构建脚本使用 Windows 自带的 Framework64 C# 编译器生成 x64 WinForms EXE。ZIP 和 SHA-256 输出到 `dist\`，构建过程不下载依赖。框架编译器的 PE 元数据可能随构建改变，SHA-256 对应各次生成的 ZIP。测试脚本需要 Python 3.8 或更新版本，从 ZIP 解包并使用隔离配置目录和可控的测试窗口。
 
-`registry-entry.json` 是 beta 精选目录的双语条目草稿，里面的地址用于仓库公开后的提交。
+`registry-entry.json` 是用于上游 beta 精选目录的双语条目。
 
 ## English quick start
 
