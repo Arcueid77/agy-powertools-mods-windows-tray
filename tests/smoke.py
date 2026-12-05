@@ -1,0 +1,281 @@
+import ctypes as ct
+from ctypes import wintypes as w
+import json
+import shutil
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+
+USER = ct.WinDLL("user32", use_last_error=True)
+SHELL = ct.WinDLL("shell32", use_last_error=True)
+ENUM = ct.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+PLUGIN = "agy-powertools-mods-windows-tray"
+MARKER = PLUGIN + ".recovery.v1"
+HEARTBEAT = "agy-tray-fixture-heartbeat"
+TRAY_CAPTION = "Antigravity Windows Tray"
+FIXTURE_CAPTION = "Antigravity Tray Acceptance Fixture"
+
+
+def bind(library, name, result, *params):
+    method = getattr(library, name)
+    method.restype = result
+    method.argtypes = params
+    return method
+
+
+enum_windows = bind(USER, "EnumWindows", w.BOOL, ENUM, w.LPARAM)
+window_text = bind(USER, "GetWindowTextW", ct.c_int, w.HWND, w.LPWSTR, ct.c_int)
+window_thread = bind(USER, "GetWindowThreadProcessId", w.DWORD, w.HWND, ct.POINTER(w.DWORD))
+show_window = bind(USER, "ShowWindowAsync", w.BOOL, w.HWND, ct.c_int)
+visible = bind(USER, "IsWindowVisible", w.BOOL, w.HWND)
+iconic = bind(USER, "IsIconic", w.BOOL, w.HWND)
+zoomed = bind(USER, "IsZoomed", w.BOOL, w.HWND)
+post = bind(USER, "PostMessageW", w.BOOL, w.HWND, w.UINT, w.WPARAM, w.LPARAM)
+get_property = bind(USER, "GetPropW", w.HANDLE, w.HWND, w.LPCWSTR)
+set_property = bind(USER, "SetPropW", w.BOOL, w.HWND, w.LPCWSTR, w.HANDLE)
+remove_property = bind(USER, "RemovePropW", w.HANDLE, w.HWND, w.LPCWSTR)
+register_message = bind(USER, "RegisterWindowMessageW", w.UINT, w.LPCWSTR)
+
+
+class IconIdentifier(ct.Structure):
+    _fields_ = [("size", w.DWORD), ("window", w.HWND), ("id", w.UINT), ("guid", ct.c_byte * 16)]
+
+
+class IconData(ct.Structure):
+    _fields_ = [
+        ("size", w.DWORD), ("window", w.HWND), ("id", w.UINT), ("flags", w.UINT),
+        ("message", w.UINT), ("icon", w.HICON), ("tip", ct.c_wchar * 128), ("state", w.DWORD),
+        ("stateMask", w.DWORD), ("info", ct.c_wchar * 256), ("timeOrVersion", w.UINT),
+        ("infoTitle", ct.c_wchar * 64), ("infoFlags", w.DWORD), ("guid", ct.c_byte * 16),
+        ("balloonIcon", w.HICON),
+    ]
+
+
+icon_rect = bind(SHELL, "Shell_NotifyIconGetRect", ct.c_long, ct.POINTER(IconIdentifier), ct.POINTER(w.RECT))
+notify = bind(SHELL, "Shell_NotifyIconW", w.BOOL, w.DWORD, ct.POINTER(IconData))
+
+
+def window_for(process, caption):
+    found = []
+
+    @ENUM
+    def visit(hwnd, _unused):
+        owner = w.DWORD()
+        window_thread(hwnd, ct.byref(owner))
+        if owner.value == process.pid:
+            text = ct.create_unicode_buffer(160)
+            window_text(hwnd, text, len(text))
+            if text.value == caption:
+                found.append(hwnd)
+        return True
+
+    enum_windows(visit, 0)
+    return found[0] if found else None
+
+
+def wait_for(predicate, label, timeout=9):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = predicate()
+        if value:
+            return value
+        time.sleep(0.08)
+    raise AssertionError("Timed out: " + label)
+
+
+def tray_exists(hwnd):
+    identity = IconIdentifier(size=ct.sizeof(IconIdentifier), window=hwnd, id=1)
+    return icon_rect(ct.byref(identity), ct.byref(w.RECT())) == 0
+
+
+def check_pe(executable):
+    data = executable.read_bytes()
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    assert data[pe:pe + 4] == b"PE\0\0"
+    assert struct.unpack_from("<H", data, pe + 4)[0] == 0x8664
+    assert struct.unpack_from("<H", data, pe + 24)[0] == 0x20B
+    assert struct.unpack_from("<H", data, pe + 24 + 68)[0] == 2  # Windows GUI
+
+
+def test(package, fixture_path, test_root):
+    processes = []
+    home = test_root / "Test User Profile"
+    plugins = home / ".gemini" / "config" / "plugins"
+    sentinel = plugins / "agy-powertools" / "sentinel.txt"
+    sentinel.parent.mkdir(parents=True)
+    sentinel.write_text("Powertools sibling remains untouched", encoding="utf-8")
+    installed = plugins / PLUGIN
+    state = home / ".gemini" / "antigravity" / "plugin_data" / PLUGIN
+    package_manager = package / "manage.ps1"
+    target = installed / "AgyWindowsTray.exe"
+    failed = True
+
+    def start(arguments):
+        process = subprocess.Popen([str(arg) for arg in arguments])
+        processes.append(process)
+        return process
+
+    def manage(script, action):
+        subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
+                        str(script), "-Action", action, "-HomeDirectory", str(home)], check=True, timeout=20)
+
+    def launch_fixture(path, minimized=False):
+        process = start([path, FIXTURE_CAPTION] + (["minimized"] if minimized else []))
+        hwnd = wait_for(lambda: window_for(process, FIXTURE_CAPTION), "fixture window")
+        wait_for(lambda: visible(hwnd) and iconic(hwnd) == minimized, "fixture placement")
+        return process, hwnd
+
+    def launch_tray():
+        process = start([target, "--home", home, "--antigravity-exe", fixture_path])
+        hwnd = wait_for(lambda: window_for(process, TRAY_CAPTION), "tray message window")
+        wait_for(lambda: tray_exists(hwnd), "real shell notification icon")
+        return process, hwnd
+
+    def restore_cli():
+        assert start([target, "--restore", "--home", home]).wait(timeout=12) == 0
+
+    def minimize(hwnd):
+        assert show_window(hwnd, 6)
+        wait_for(lambda: not visible(hwnd), "minimized window hidden")
+        assert get_property(hwnd, MARKER)
+        return wait_for(lambda: next(state.glob("recovery-*.json"), None), "persisted recovery journal")
+
+    try:
+        check_pe(package / target.name)
+        manage(package_manager, "Install")
+        assert target.read_bytes() == (package / target.name).read_bytes()
+        print("PASS package x64 GUI and sibling install", flush=True)
+
+        fixture, hwnd = launch_fixture(fixture_path, minimized=True)
+        helper, tray = launch_tray()
+        duplicate = start([target, "--home", home, "--antigravity-exe", fixture_path])
+        assert duplicate.wait(timeout=5) == 0 and helper.poll() is None
+        time.sleep(1.5)
+        assert visible(hwnd) and iconic(hwnd) and not get_property(hwnd, MARKER)
+        assert show_window(hwnd, 9)
+        wait_for(lambda: visible(hwnd) and not iconic(hwnd), "initial restore")
+        time.sleep(1.45)
+        assert visible(hwnd) and not iconic(hwnd)
+        print("PASS one helper and already-minimized window remains visible after first restore", flush=True)
+
+        for index in range(3):
+            if index == 2:
+                assert show_window(hwnd, 3)
+                wait_for(lambda: zoomed(hwnd), "maximized fixture")
+                time.sleep(0.9)
+            minimize(hwnd)
+            before = get_property(hwnd, HEARTBEAT)
+            wait_for(lambda: get_property(hwnd, HEARTBEAT) > before, "background task heartbeat while hidden")
+            assert fixture.poll() is None and not visible(hwnd)
+            assert post(tray, 0x8001, 1, 0x202)  # Explorer left-click callback
+            wait_for(lambda: visible(hwnd) and not iconic(hwnd), "tray click restores original HWND")
+            if index == 2:
+                assert zoomed(hwnd)
+            time.sleep(0.8)
+            assert visible(hwnd) and not iconic(hwnd)
+        print("PASS three minimize/restore cycles, preserved maximized state and continuous fixture work", flush=True)
+
+        decoy_path = test_root / "decoy" / fixture_path.name
+        decoy_path.parent.mkdir()
+        shutil.copyfile(fixture_path, decoy_path)
+        decoy, decoy_hwnd = launch_fixture(decoy_path)
+        time.sleep(0.85)
+        assert show_window(decoy_hwnd, 6)
+        time.sleep(1.4)
+        assert visible(decoy_hwnd) and iconic(decoy_hwnd) and not get_property(decoy_hwnd, MARKER)
+        print("PASS same title and filename at another executable path ignored", flush=True)
+
+        data = IconData(size=ct.sizeof(IconData), window=tray, id=1)
+        assert notify(2, ct.byref(data)), "could not remove the test helper icon"
+        wait_for(lambda: not tray_exists(tray), "shell lost the test icon")
+        assert post(tray, register_message("TaskbarCreated"), 0, 0)
+        wait_for(lambda: tray_exists(tray), "TaskbarCreated re-registers a real notification icon")
+        print("PASS Explorer restart notification after removing real icon (simulated broadcast)", flush=True)
+
+        # As at first launch, the assistant observes a fresh baseline once the
+        # icon returns before accepting another minimize transition.
+        time.sleep(1.45)
+        minimize(hwnd)
+        assert post(tray, 0x10, 0, 0)
+        assert helper.wait(timeout=7) == 0
+        assert visible(hwnd) and not iconic(hwnd) and fixture.poll() is None
+        assert not list(state.glob("recovery-*.json"))
+        print("PASS normal helper exit restores and clears journal", flush=True)
+
+        helper, _ = launch_tray()
+        time.sleep(0.8)
+        journal = minimize(hwnd)
+        saved = journal.read_text(encoding="utf-8")
+        helper.kill()
+        helper.wait(timeout=6)
+        assert not visible(hwnd) and journal.exists()
+        restore_cli()
+        assert visible(hwnd) and not iconic(hwnd) and not journal.exists()
+        print("PASS packaged --restore after force-killing only the helper", flush=True)
+
+        helper, _ = launch_tray()
+        time.sleep(0.8)
+        journal = minimize(hwnd)
+        saved = journal.read_text(encoding="utf-8")
+        helper.kill()
+        helper.wait(timeout=6)
+        assert post(hwnd, 0x80C1, 0, 0)
+        new_window = wait_for(lambda: (candidate := window_for(fixture, FIXTURE_CAPTION)) and candidate != hwnd and candidate,
+                              "new window in the same process")
+        wait_for(lambda: visible(new_window) and iconic(new_window), "new window starts minimized")
+        restore_cli()
+        assert iconic(new_window) and not journal.exists()
+        reused = json.loads(saved)
+        reused["Windows"][0]["Window"]["Handle"] = new_window
+        journal.write_text(json.dumps(reused), encoding="utf-8")
+        restore_cli()
+        assert visible(new_window) and iconic(new_window) and not journal.exists()
+        print("PASS expired window and simulated HWND reuse with matching process are ignored", flush=True)
+
+        assert post(new_window, 0x10, 0, 0)
+        assert fixture.wait(timeout=6) == 0
+        fixture, hwnd = launch_fixture(fixture_path, minimized=True)
+        restarted = json.loads(saved)
+        item = restarted["Windows"][0]
+        owner_pid = w.DWORD()
+        item["Window"]["Thread"] = window_thread(hwnd, ct.byref(owner_pid))
+        item["Window"]["Pid"] = owner_pid.value
+        item["Window"]["Handle"] = hwnd
+        assert set_property(hwnd, MARKER, item["Marker"])
+        journal.write_text(json.dumps(restarted), encoding="utf-8")
+        restore_cli()
+        assert iconic(hwnd) and not journal.exists()
+        remove_property(hwnd, MARKER)
+        print("PASS process restart rejects a stale creation timestamp even with a matching marker", flush=True)
+
+        assert show_window(hwnd, 9)
+        wait_for(lambda: not iconic(hwnd), "restore fixture for uninstall test")
+        helper, _ = launch_tray()
+        time.sleep(0.8)
+        minimize(hwnd)
+        manage(installed / "manage.ps1", "Uninstall")
+        assert helper.wait(timeout=6) == 0
+        assert visible(hwnd) and not iconic(hwnd) and fixture.poll() is None
+        assert not installed.exists() and not state.exists() and not get_property(hwnd, MARKER)
+        assert sentinel.read_text(encoding="utf-8") == "Powertools sibling remains untouched"
+        print("PASS uninstall with a hidden window restores first and removes only owned state", flush=True)
+        failed = False
+    finally:
+        if target.exists():
+            try:
+                restore_cli()
+            except (AssertionError, OSError, subprocess.TimeoutExpired):
+                pass
+        for process in reversed(processes):
+            if process.poll() is None:
+                process.terminate()
+            process.wait(timeout=5)
+        if failed:
+            print("Fixture files kept at " + str(test_root), flush=True)
+
+
+if __name__ == "__main__":
+    test(*(Path(arg).resolve() for arg in sys.argv[1:]))

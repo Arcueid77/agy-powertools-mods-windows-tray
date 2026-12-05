@@ -1,0 +1,160 @@
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Security.Cryptography;
+using System.Security.Principal;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+
+namespace AgyWindowsTray
+{
+    internal static class Program
+    {
+        internal const string PluginId = "agy-powertools-mods-windows-tray";
+        internal const string Caption = "Antigravity Windows Tray";
+        internal const string WindowMarker = PluginId + ".recovery.v1";
+        internal static readonly bool Chinese = Thread.CurrentThread.CurrentUICulture.Name.StartsWith("zh", StringComparison.OrdinalIgnoreCase);
+
+        internal static string Text(string en, string zh)
+        {
+            return Chinese ? zh : en;
+        }
+
+        [STAThread]
+        private static int Main(string[] args)
+        {
+            bool consoleMode = Array.Exists(args, arg => arg == "--restore" || arg == "--help");
+            if (consoleMode) Windows.AttachConsole(0xffffffff);
+            try
+            {
+                return Run(args);
+            }
+            catch (Exception error)
+            {
+                if (consoleMode) Console.Error.WriteLine(error.Message);
+                else MessageBox.Show(error.Message, Caption, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return 1;
+            }
+        }
+
+        private static int Run(string[] args)
+        {
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            string executable = null;
+            bool restore = false;
+            for (int i = 0; i < args.Length; i++)
+            {
+                switch (args[i])
+                {
+                    case "--restore": restore = true; break;
+                    case "--home": home = Next(args, ref i); break;
+                    case "--antigravity-exe": executable = Next(args, ref i); break;
+                    case "--help":
+                        Console.WriteLine("AgyWindowsTray.exe [--antigravity-exe <absolute path>] [--home <absolute path>]");
+                        Console.WriteLine("AgyWindowsTray.exe --restore [--home <absolute path>]");
+                        return 0;
+                    default: throw new ArgumentException("Unknown argument: " + args[i]);
+                }
+            }
+
+            home = LocalPaths.FullPath(home);
+            var journal = new Journal(home);
+            string sid;
+            using (var user = WindowsIdentity.GetCurrent()) sid = user.User.Value;
+            string key;
+            using (var sha = SHA256.Create())
+                key = BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(sid + "|" + home.ToUpperInvariant()))).Replace("-", "");
+            string name = @"Local\" + PluginId + "." + key;
+
+            using (var mutex = new Mutex(false, name + ".mutex"))
+            using (var stop = new EventWaitHandle(false, EventResetMode.AutoReset, name + ".stop"))
+            {
+                if (!TakeMutex(mutex, 0))
+                {
+                    if (!restore) return 0;
+                    stop.Set();
+                    if (!TakeMutex(mutex, 7000))
+                    {
+                        Console.Error.WriteLine("The tray assistant is still running. Recovery records were kept.");
+                        return 2;
+                    }
+                }
+                try
+                {
+                    journal.Load();
+                    var recovery = new Recovery(journal);
+                    if (restore)
+                    {
+                        bool complete = recovery.RestoreAll();
+                        if (!complete) Console.Error.WriteLine("Some windows could not be confirmed restored. Recovery records were kept.");
+                        return complete ? 0 : 2;
+                    }
+
+                    var monitor = new MinimizeMonitor(new Targets(executable), recovery);
+                    Application.EnableVisualStyles();
+                    Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
+                    using (var tray = new Tray(monitor, recovery, stop))
+                    {
+                        try { Application.Run(tray); }
+                        finally
+                        {
+                            if (!recovery.RestoreAll())
+                                MessageBox.Show(Text("Some windows are still pending recovery. Run AgyWindowsTray.exe --restore.",
+                                    "仍有窗口待恢复。可运行 AgyWindowsTray.exe --restore。"), Caption, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        }
+                    }
+                    return 0;
+                }
+                finally { mutex.ReleaseMutex(); }
+            }
+        }
+
+        private static string Next(string[] args, ref int index)
+        {
+            if (++index >= args.Length) throw new ArgumentException("A path is required.");
+            return args[index];
+        }
+
+        private static bool TakeMutex(Mutex mutex, int timeout)
+        {
+            try { return mutex.WaitOne(timeout); }
+            catch (AbandonedMutexException) { return true; }
+        }
+    }
+
+    internal static class LocalPaths
+    {
+        internal static string FullPath(string value)
+        {
+            if (String.IsNullOrWhiteSpace(value)) throw new ArgumentException("A local path is required.");
+            string full = Path.GetFullPath(value);
+            if (value.Length < 3 || !Char.IsLetter(value[0]) || value[1] != ':' ||
+                (value[2] != '\\' && value[2] != '/') || full.IndexOf(':', 2) >= 0)
+                throw new ArgumentException("Use an absolute path on a local drive.");
+            var driveType = new DriveInfo(Path.GetPathRoot(full)).DriveType;
+            if (driveType != DriveType.Fixed && driveType != DriveType.Removable && driveType != DriveType.Ram)
+                throw new ArgumentException("Use an absolute path on a local drive.");
+            return full.Length == 3 ? full : full.TrimEnd('\\');
+        }
+
+        internal static void CheckDirectoryChain(string path)
+        {
+            var chain = new System.Collections.Generic.Stack<DirectoryInfo>();
+            for (var directory = new DirectoryInfo(path); directory != null; directory = directory.Parent)
+                chain.Push(directory);
+            foreach (var directory in chain) CheckAttributes(directory.FullName, true);
+        }
+
+        internal static void CheckAttributes(string path, bool directory)
+        {
+            FileAttributes attributes;
+            try { attributes = File.GetAttributes(path); }
+            catch (FileNotFoundException) { return; }
+            catch (DirectoryNotFoundException) { return; }
+            if ((attributes & FileAttributes.ReparsePoint) != 0 ||
+                ((attributes & FileAttributes.Directory) != 0) != directory)
+                throw new IOException("Unexpected file, directory, or link at " + path);
+        }
+    }
+}

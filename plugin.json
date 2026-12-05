@@ -1,0 +1,7 @@
+{
+  "name": "agy-powertools-mods-windows-tray",
+  "displayName": "Antigravity Windows Tray",
+  "version": "0.1.0",
+  "author": "Arcueid77",
+  "description": "An independently launched Windows x64 helper that minimizes Antigravity to the tray and restores the original window."
+}
