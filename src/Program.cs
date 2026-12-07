@@ -43,16 +43,19 @@ namespace AgyWindowsTray
             string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             string executable = null;
             bool restore = false;
+            bool hideForeground = false;
             for (int i = 0; i < args.Length; i++)
             {
                 switch (args[i])
                 {
                     case "--restore": restore = true; break;
+                    case "--hide-foreground": hideForeground = true; break;
                     case "--home": home = Next(args, ref i); break;
                     case "--antigravity-exe": executable = Next(args, ref i); break;
                     case "--help":
                         Console.WriteLine("AgyWindowsTray.exe [--antigravity-exe <absolute path>] [--home <absolute path>]");
                         Console.WriteLine("AgyWindowsTray.exe --restore [--home <absolute path>]");
+                        Console.WriteLine("AgyWindowsTray.exe --hide-foreground [--home <absolute path>]");
                         return 0;
                     default: throw new ArgumentException("Unknown argument: " + args[i]);
                 }
@@ -69,9 +72,15 @@ namespace AgyWindowsTray
 
             using (var mutex = new Mutex(false, name + ".mutex"))
             using (var stop = new EventWaitHandle(false, EventResetMode.AutoReset, name + ".stop"))
+            using (var hide = new EventWaitHandle(false, EventResetMode.AutoReset, name + ".hide"))
             {
                 if (!TakeMutex(mutex, 0))
                 {
+                    if (hideForeground)
+                    {
+                        hide.Set();
+                        return 0;
+                    }
                     if (!restore) return 0;
                     stop.Set();
                     if (!TakeMutex(mutex, 7000))
@@ -80,26 +89,34 @@ namespace AgyWindowsTray
                         return 2;
                     }
                 }
+                else if (hideForeground)
+                {
+                    mutex.ReleaseMutex();
+                    return 1;
+                }
                 try
                 {
                     journal.Load();
                     var recovery = new Recovery(journal);
                     if (restore)
                     {
-                        bool complete = recovery.RestoreAll();
+                        bool complete = recovery.RestoreAll(false);
                         if (!complete) Console.Error.WriteLine("Some windows could not be confirmed restored. Recovery records were kept.");
                         return complete ? 0 : 2;
                     }
 
-                    var monitor = new MinimizeMonitor(new Targets(executable), recovery);
+                    try { Windows.SetThreadDpiAwarenessContext(new IntPtr(-4)); }
+                    catch (EntryPointNotFoundException) { }
+                    var targets = new Targets(executable);
+                    var monitor = new MinimizeMonitor(targets, recovery);
                     Application.EnableVisualStyles();
                     Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
-                    using (var tray = new Tray(monitor, recovery, stop))
+                    using (var tray = new Tray(targets, monitor, recovery, stop, hide))
                     {
                         try { Application.Run(tray); }
                         finally
                         {
-                            if (!recovery.RestoreAll())
+                            if (!recovery.RestoreAll(false))
                                 MessageBox.Show(Text("Some windows are still pending recovery. Run AgyWindowsTray.exe --restore.",
                                     "仍有窗口待恢复。可运行 AgyWindowsTray.exe --restore。"), Caption, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                         }

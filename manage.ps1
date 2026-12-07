@@ -7,7 +7,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $id = 'agy-powertools-mods-windows-tray'
-$files = @('AgyWindowsTray.exe','plugin.json','LICENSE','README.md','manage.ps1')
+$files = @('AgyWindowsTray.exe','plugin.json','LICENSE','README.md','manage.ps1','sidecars\tray\sidecar.json','sidecars\tray\main.mjs')
+$subdirs = @('sidecars\tray','sidecars')
 $homePath = [IO.Path]::GetFullPath($HomeDirectory)
 if ($HomeDirectory -notmatch '^[A-Za-z]:[\\/]' -or $homePath.Length -le 3 -or $homePath.IndexOf(':', 2) -ge 0 -or
     $homePath -match '[\r\n"]' -or ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($homePath))).DriveType -notin @('Fixed', 'Removable', 'Ram')) {
@@ -31,6 +32,13 @@ function Assert-OrdinaryDirectory([string] $Directory) {
 }
 
 function Assert-CompanionPackage([string] $Directory) {
+    foreach ($subdir in $subdirs) {
+        $dirPath = Join-Path $Directory $subdir
+        $dirItem = Get-Item -LiteralPath $dirPath -Force -ErrorAction Stop
+        if (!$dirItem.PSIsContainer -or ($dirItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Unexpected package directory $($dirItem.FullName)"
+        }
+    }
     foreach ($file in $files) {
         $item = Get-Item -LiteralPath (Join-Path $Directory $file) -Force -ErrorAction Stop
         if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
@@ -49,10 +57,16 @@ if ($Action -eq 'Install') {
     if (Test-Path -LiteralPath $destination) { throw 'The companion folder already exists. Restore and uninstall that copy before installing a new one.' }
     Assert-OrdinaryDirectory $PSScriptRoot
     Assert-CompanionPackage $PSScriptRoot
-    $stage = Join-Path $plugins ('.' + $id + '-' + [Guid]::NewGuid().ToString('N'))
+    $configRoot = Split-Path -Parent $plugins
+    [void][IO.Directory]::CreateDirectory($plugins)
+    $stage = Join-Path $configRoot ('.' + $id + '-' + [Guid]::NewGuid().ToString('N'))
     [void][IO.Directory]::CreateDirectory($stage)
     try {
-        foreach ($file in $files) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $stage }
+        foreach ($file in $files) {
+            $target = Join-Path $stage $file
+            [void][IO.Directory]::CreateDirectory((Split-Path -Parent $target))
+            Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $target
+        }
         [IO.Directory]::Move($stage, $destination)
     }
     finally {
@@ -60,6 +74,10 @@ if ($Action -eq 'Install') {
             foreach ($file in $files) {
                 $path = Join-Path $stage $file
                 if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path }
+            }
+            foreach ($subdir in $subdirs) {
+                $dirPath = Join-Path $stage $subdir
+                if ((Test-Path -LiteralPath $dirPath) -and !(Get-ChildItem -LiteralPath $dirPath -Force)) { Remove-Item -LiteralPath $dirPath }
             }
             if (!(Get-ChildItem -LiteralPath $stage -Force)) { Remove-Item -LiteralPath $stage }
         }
@@ -82,6 +100,10 @@ if ((Test-Path -LiteralPath $state) -and (Get-ChildItem -LiteralPath $state -For
     throw 'There is another recovery journal. Restore the windows in their original Windows session first.'
 }
 foreach ($file in $files) { Remove-Item -LiteralPath (Join-Path $destination $file) }
+foreach ($subdir in $subdirs) {
+    $dirPath = Join-Path $destination $subdir
+    if ((Test-Path -LiteralPath $dirPath) -and !(Get-ChildItem -LiteralPath $dirPath -Force)) { Remove-Item -LiteralPath $dirPath }
+}
 if (!(Get-ChildItem -LiteralPath $destination -Force)) { Remove-Item -LiteralPath $destination }
 if ((Test-Path -LiteralPath $state) -and !(Get-ChildItem -LiteralPath $state -Force)) { Remove-Item -LiteralPath $state }
 Write-Output "Uninstalled $destination"

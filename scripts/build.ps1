@@ -26,11 +26,14 @@ try {
         throw 'plugin.json and AssemblyInfo.cs versions differ.'
     }
 
-    foreach ($file in @('plugin.json','LICENSE','README.md','manage.ps1')) {
-        Copy-Item -LiteralPath (Join-Path $root $file) -Destination $package
+    foreach ($file in @('plugin.json','LICENSE','README.md','manage.ps1','sidecars\tray\sidecar.json','sidecars\tray\main.mjs')) {
+        $target = Join-Path $package $file
+        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $target))
+        Copy-Item -LiteralPath (Join-Path $root $file) -Destination $target
     }
     $epoch = [DateTime]::new(2000, 1, 1, 12, 0, 0, [DateTimeKind]::Utc)
-    Get-ChildItem -LiteralPath $package -File | ForEach-Object { $_.LastWriteTimeUtc = $epoch }
+    Get-ChildItem -LiteralPath $package -Recurse -File | ForEach-Object { $_.LastWriteTimeUtc = $epoch }
+    Get-ChildItem -LiteralPath $package -Recurse -Directory | ForEach-Object { $_.LastWriteTimeUtc = $epoch }
     (Get-Item -LiteralPath $package).LastWriteTimeUtc = $epoch
     $fileName = $manifest.name + '-v' + $manifest.version + '-windows-x64.zip'
     $stagedZip = Join-Path $stage $fileName
@@ -46,9 +49,13 @@ try {
     [pscustomobject]@{ Zip = $zip; SHA256 = $hash; Version = $manifest.version; Platform = 'win-x64' } | ConvertTo-Json -Compress
 }
 finally {
-    foreach ($file in @('AgyWindowsTray.exe','plugin.json','LICENSE','README.md','manage.ps1')) {
+    foreach ($file in @('AgyWindowsTray.exe','plugin.json','LICENSE','README.md','manage.ps1','sidecars\tray\sidecar.json','sidecars\tray\main.mjs')) {
         $target = Join-Path $package $file
         if (Test-Path -LiteralPath $target -PathType Leaf) { Remove-Item -LiteralPath $target }
+    }
+    foreach ($subdir in @('sidecars\tray','sidecars')) {
+        $dirPath = Join-Path $package $subdir
+        if ((Test-Path -LiteralPath $dirPath) -and !(Get-ChildItem -LiteralPath $dirPath -Force)) { Remove-Item -LiteralPath $dirPath }
     }
     if ($stagedZip -and (Test-Path -LiteralPath $stagedZip -PathType Leaf)) { Remove-Item -LiteralPath $stagedZip }
     if ($previousZip -and (Test-Path -LiteralPath $previousZip -PathType Leaf)) { Remove-Item -LiteralPath $previousZip }

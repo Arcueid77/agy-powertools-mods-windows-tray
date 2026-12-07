@@ -1,0 +1,13 @@
+{
+  "command": "node",
+  "args": [
+    "main.mjs"
+  ],
+  "env": {
+    "NODE_USE_ENV_PROXY": "0"
+  },
+  "restart_policy": "on-failure",
+  "display_name": "Antigravity Windows Tray",
+  "description": "Starts AgyWindowsTray.exe with Antigravity on Windows and restores hidden windows on shutdown.",
+  "has_web_ui": false
+}
