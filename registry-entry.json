@@ -2,8 +2,8 @@
   "id": "agy-powertools-mods-windows-tray",
   "name": "agy-powertools-mods-windows-tray",
   "author": "Arcueid77",
-  "repoUrl": "https://github.com/Arcueid77/agy-powertools-mods-windows-tray",
-  "releasesUrl": "https://github.com/Arcueid77/agy-powertools-mods-windows-tray/releases",
+  "repoUrl": "https://github.com/Arcueid77/agy-windows-tray",
+  "releasesUrl": "https://github.com/Arcueid77/agy-windows-tray/releases",
   "category": "extension",
   "summary": {
     "zh-CN": "Windows x64 托盘助手，按需隐藏已最小化的 Antigravity 窗口并恢复原窗口。",
